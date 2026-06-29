@@ -7,6 +7,8 @@ on:
 jobs:
   release:
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -15,8 +17,7 @@ jobs:
           go-version: stable
 
       - name: Build
-        run: |
-          go build -ldflags="-H windowsgui" -o session-manager.exe .
+        run: go build -ldflags="-H windowsgui" -o session-manager.exe .
 
       - name: Delete previous release
         env:
@@ -24,16 +25,17 @@ jobs:
         run: |
           $tag = "latest"
           $release = gh release view $tag --json id --jq .id 2>$null
-          if ($release) {
+          if ($LASTEXITCODE -eq 0 -and $release) {
             gh release delete $tag -y
             git push --delete origin $tag 2>$null
           }
+          $LASTEXITCODE = 0
 
       - name: Create Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "latest"
-          git tag $tag
-          git push origin $tag
+          git tag -f $tag
+          git push -f origin $tag
           gh release create $tag --title "Latest Build" --notes "Auto-built from main branch" session-manager.exe
