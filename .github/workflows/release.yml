@@ -16,6 +16,11 @@ jobs:
         with:
           go-version: stable
 
+      - name: Generate manifest (rsrc.syso)
+        run: |
+          go install github.com/akavel/rsrc@latest
+          rsrc -manifest app.manifest -o rsrc.syso
+
       - name: Build
         run: go build -ldflags="-s -w -H windowsgui" -o session-manager.exe .
 
