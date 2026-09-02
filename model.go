@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
 	"github.com/lxn/walk"
+	_ "modernc.org/sqlite"
 )
 
 // ---------- Data Types ----------
@@ -54,6 +54,7 @@ func (e *BakEntry) TypeLabel() string {
 
 var (
 	codexDir   string
+	codexIndex string
 	opencodeDB string
 	bakDir     string
 )
@@ -61,6 +62,7 @@ var (
 func init() {
 	home := os.Getenv("USERPROFILE")
 	codexDir = filepath.Join(home, ".codex", "sessions")
+	codexIndex = filepath.Join(home, ".codex", "session_index.jsonl")
 	opencodeDB = filepath.Join(home, ".local", "share", "opencode", "opencode.db")
 	exe, _ := os.Executable()
 	bakDir = filepath.Join(filepath.Dir(exe), "bak")
@@ -197,6 +199,10 @@ func backupFileName(prefix, source, id string) string {
 }
 
 func writeZip(zipPath, internalName string, data []byte) error {
+	return writeZipEntries(zipPath, map[string][]byte{internalName: data})
+}
+
+func writeZipEntries(zipPath string, entries map[string][]byte) error {
 	f, err := os.Create(zipPath)
 	if err != nil {
 		return err
@@ -206,12 +212,16 @@ func writeZip(zipPath, internalName string, data []byte) error {
 	w := zip.NewWriter(f)
 	defer w.Close()
 
-	dst, err := w.Create(internalName)
-	if err != nil {
-		return err
+	for internalName, data := range entries {
+		dst, err := w.Create(internalName)
+		if err != nil {
+			return err
+		}
+		if _, err = dst.Write(data); err != nil {
+			return err
+		}
 	}
-	_, err = dst.Write(data)
-	return err
+	return nil
 }
 
 func readZipEntry(zipPath, nameSuffix string) ([]byte, error) {
@@ -257,8 +267,11 @@ func backupCodexFile(srcPath string) error {
 	if err != nil {
 		return err
 	}
-	return writeZip(backupFileName("bak", "codex", extractID(srcPath)),
-		filepath.Base(srcPath), data)
+	entries := map[string][]byte{filepath.Base(srcPath): data}
+	if indexLine := codexIndexLine(extractID(srcPath)); len(indexLine) > 0 {
+		entries["session_index.json"] = indexLine
+	}
+	return writeZipEntries(backupFileName("bak", "codex", extractID(srcPath)), entries)
 }
 
 func moveCodexFile(srcPath string) error {
@@ -267,10 +280,55 @@ func moveCodexFile(srcPath string) error {
 		return err
 	}
 	zipPath := backupFileName("del", "codex", extractID(srcPath))
-	if err := writeZip(zipPath, filepath.Base(srcPath), data); err != nil {
+	entries := map[string][]byte{filepath.Base(srcPath): data}
+	if indexLine := codexIndexLine(extractID(srcPath)); len(indexLine) > 0 {
+		entries["session_index.json"] = indexLine
+	}
+	if err := writeZipEntries(zipPath, entries); err != nil {
 		return err
 	}
+	if err := removeCodexIndex(extractID(srcPath)); err != nil { return err }
 	return os.Remove(srcPath)
+}
+
+func codexIndexLine(id string) []byte {
+	data, err := os.ReadFile(codexIndex)
+	if err != nil {
+		return nil
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		var entry struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal([]byte(line), &entry) == nil && entry.ID == id {
+			return []byte(line + "\n")
+		}
+	}
+	return nil
+}
+
+func removeCodexIndex(id string) error {
+	data, err := os.ReadFile(codexIndex)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	lines := strings.Split(string(data), "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		var entry struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal([]byte(line), &entry) == nil && entry.ID == id {
+			continue
+		}
+		if strings.TrimSpace(line) != "" {
+			kept = append(kept, line)
+		}
+	}
+	return os.WriteFile(codexIndex, []byte(strings.Join(kept, "\n")+"\n"), 0644)
 }
 
 func extractID(path string) string {
@@ -282,25 +340,53 @@ func extractID(path string) string {
 	return name
 }
 
-func exportOpenCodeSession(id string) (map[string]interface{}, error) {
-	db, err := sql.Open("sqlite", opencodeDB)
+func queryRowsAsMaps(rows *sql.Rows) ([]map[string]interface{}, error) {
+	cols, err := rows.Columns()
 	if err != nil {
 		return nil, err
+	}
+	var result []map[string]interface{}
+	for rows.Next() {
+		values := make([]interface{}, len(cols))
+		ptrs := make([]interface{}, len(cols))
+		for i := range values {
+			ptrs[i] = &values[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return nil, err
+		}
+		m := make(map[string]interface{}, len(cols))
+		for i, col := range cols {
+			if b, ok := values[i].([]byte); ok {
+				m[col] = string(b)
+			} else {
+				m[col] = values[i]
+			}
+		}
+		result = append(result, m)
+	}
+	return result, rows.Err()
+}
+
+func exportOpenCodeSession(id string) (map[string]interface{}, []map[string]interface{}, []map[string]interface{}, error) {
+	db, err := sql.Open("sqlite", opencodeDB)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	defer db.Close()
 
 	rows, err := db.Query("SELECT * FROM session WHERE id = ?", id)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	defer rows.Close()
 
 	cols, err := rows.Columns()
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	if !rows.Next() {
-		return nil, fmt.Errorf("session not found: %s", id)
+		return nil, nil, nil, fmt.Errorf("session not found: %s", id)
 	}
 
 	values := make([]interface{}, len(cols))
@@ -309,7 +395,7 @@ func exportOpenCodeSession(id string) (map[string]interface{}, error) {
 		ptrs[i] = &values[i]
 	}
 	if err := rows.Scan(ptrs...); err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 
 	data := make(map[string]interface{})
@@ -326,16 +412,44 @@ func exportOpenCodeSession(id string) (map[string]interface{}, error) {
 			data[col] = v
 		}
 	}
-	return data, nil
+	messages, err := db.Query("SELECT * FROM message WHERE session_id = ?", id)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer messages.Close()
+	messageData, err := queryRowsAsMaps(messages)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	parts, err := db.Query("SELECT * FROM part WHERE session_id = ?", id)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer parts.Close()
+	partData, err := queryRowsAsMaps(parts)
+	return data, messageData, partData, err
 }
 
 func saveOpenCodeToZip(id, prefix string) error {
-	data, err := exportOpenCodeSession(id)
+	data, messages, parts, err := exportOpenCodeSession(id)
 	if err != nil {
 		return err
 	}
-	jsonData, _ := json.MarshalIndent(data, "", "  ")
-	return writeZip(backupFileName(prefix, "opencode", id), "session.json", jsonData)
+	jsonData, err := json.MarshalIndent(data, "", "  ")
+	if err != nil {
+		return err
+	}
+	messageData, err := json.MarshalIndent(messages, "", "  ")
+	if err != nil {
+		return err
+	}
+	partData, err := json.MarshalIndent(parts, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeZipEntries(backupFileName(prefix, "opencode", id), map[string][]byte{
+		"session.json": jsonData, "messages.json": messageData, "parts.json": partData,
+	})
 }
 
 func deleteOpenCodeRow(id string) error {
@@ -344,8 +458,30 @@ func deleteOpenCodeRow(id string) error {
 		return err
 	}
 	defer db.Close()
-	_, err = db.Exec("DELETE FROM session WHERE id = ?", id)
-	return err
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	// OpenCode keeps session state in several child tables. Delete these
+	// explicitly because SQLite foreign-key cascades may be disabled.
+	for _, table := range []string{"part", "message", "session_context_epoch", "session_input", "session_message", "todo", "session_share"} {
+		var exists int
+		if err = tx.QueryRow("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", table).Scan(&exists); err == sql.ErrNoRows {
+			continue
+		} else if err != nil {
+			tx.Rollback()
+			return err
+		}
+		if _, err = tx.Exec("DELETE FROM "+table+" WHERE session_id = ?", id); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	if _, err = tx.Exec("DELETE FROM session WHERE id = ?", id); err != nil {
+		tx.Rollback()
+		return err
+	}
+	return tx.Commit()
 }
 
 func BackupSession(s *Session) error {
@@ -447,7 +583,9 @@ func parseBakZip(zipPath string) *BakEntry {
 			}
 			switch env.Type {
 			case "session_meta":
-				var p struct{ Timestamp string `json:"timestamp"` }
+				var p struct {
+					Timestamp string `json:"timestamp"`
+				}
 				if json.Unmarshal(env.Payload, &p) == nil && p.Timestamp != "" {
 					if t, err := time.Parse(time.RFC3339, p.Timestamp); err == nil {
 						e.Time = t.Format("2006-01-02 15:04")
@@ -593,9 +731,9 @@ func formatCodexContent(data []byte) (string, error) {
 
 		case "response_item":
 			var p struct {
-				Role    string              `json:"role"`
-				Phase   string              `json:"phase"`
-				Content []json.RawMessage   `json:"content"`
+				Role    string            `json:"role"`
+				Phase   string            `json:"phase"`
+				Content []json.RawMessage `json:"content"`
 			}
 			if json.Unmarshal(env.Payload, &p) != nil {
 				continue
@@ -689,8 +827,8 @@ func getOpenCodeContent(id string) (string, error) {
 		ts := time.UnixMilli(timeCreated).Format("01-02 15:04:05")
 
 		var msgData struct {
-			Role        string `json:"role"`
-			Agent       string `json:"agent"`
+			Role  string `json:"role"`
+			Agent string `json:"agent"`
 		}
 		json.Unmarshal([]byte(data), &msgData)
 
@@ -720,10 +858,10 @@ func getOpenCodeContent(id string) (string, error) {
 				continue
 			}
 			var pd struct {
-				Type     string `json:"type"`
-				Text     string `json:"text"`
-				Tool     string `json:"tool"`
-				CallID   string `json:"callID"`
+				Type   string `json:"type"`
+				Text   string `json:"text"`
+				Tool   string `json:"tool"`
+				CallID string `json:"callID"`
 			}
 			if json.Unmarshal([]byte(partData), &pd) != nil {
 				continue
@@ -785,7 +923,23 @@ func restoreCodex(e *BakEntry) error {
 		}
 	}
 	os.MkdirAll(filepath.Dir(outPath), 0755)
-	return os.WriteFile(outPath, data, 0644)
+	if err := os.WriteFile(outPath, data, 0644); err != nil {
+		return err
+	}
+	if indexLine, err := readZipEntry(e.ZipPath, "session_index.json"); err == nil {
+		if err := removeCodexIndex(e.ID); err != nil {
+			return err
+		}
+		f, err := os.OpenFile(codexIndex, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		if _, err = f.Write(indexLine); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func restoreOpenCode(e *BakEntry) error {
@@ -797,6 +951,17 @@ func restoreOpenCode(e *BakEntry) error {
 	if json.Unmarshal(data, &m) != nil {
 		return fmt.Errorf("invalid session data in backup")
 	}
+	var messages, parts []map[string]interface{}
+	if data, err := readZipEntry(e.ZipPath, "messages.json"); err == nil {
+		if json.Unmarshal(data, &messages) != nil {
+			return fmt.Errorf("invalid message data in backup")
+		}
+	}
+	if data, err := readZipEntry(e.ZipPath, "parts.json"); err == nil {
+		if json.Unmarshal(data, &parts) != nil {
+			return fmt.Errorf("invalid part data in backup")
+		}
+	}
 
 	db, err := sql.Open("sqlite", opencodeDB)
 	if err != nil {
@@ -804,17 +969,39 @@ func restoreOpenCode(e *BakEntry) error {
 	}
 	defer db.Close()
 
-	var cols, phs []string
-	var vals []interface{}
-	for k, v := range m {
-		cols = append(cols, k)
-		phs = append(phs, "?")
-		vals = append(vals, v)
+	tx, err := db.Begin()
+	if err != nil {
+		return err
 	}
-	query := fmt.Sprintf("INSERT OR REPLACE INTO session (%s) VALUES (%s)",
-		strings.Join(cols, ","), strings.Join(phs, ","))
-	_, err = db.Exec(query, vals...)
-	return err
+	insertMap := func(table string, row map[string]interface{}) error {
+		var cols, phs []string
+		var vals []interface{}
+		for k, v := range row {
+			cols = append(cols, k)
+			phs = append(phs, "?")
+			vals = append(vals, v)
+		}
+		query := fmt.Sprintf("INSERT OR REPLACE INTO %s (%s) VALUES (%s)", table, strings.Join(cols, ","), strings.Join(phs, ","))
+		_, err := tx.Exec(query, vals...)
+		return err
+	}
+	if err = insertMap("session", m); err != nil {
+		tx.Rollback()
+		return err
+	}
+	for _, row := range messages {
+		if err = insertMap("message", row); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	for _, row := range parts {
+		if err = insertMap("part", row); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // ---------- Bak Delete ----------
@@ -862,10 +1049,10 @@ func NewSessionModel(items []*Session) *SessionModel {
 	return m
 }
 
-func (m *SessionModel) RowCount() int                 { return len(m.items) }
-func (m *SessionModel) Checked(index int) bool        { return m.items[index].Checked }
+func (m *SessionModel) RowCount() int                      { return len(m.items) }
+func (m *SessionModel) Checked(index int) bool             { return m.items[index].Checked }
 func (m *SessionModel) SetChecked(index int, c bool) error { m.items[index].Checked = c; return nil }
-func (m *SessionModel) Items() []*Session             { return m.items }
+func (m *SessionModel) Items() []*Session                  { return m.items }
 
 func (m *SessionModel) Value(row, col int) interface{} {
 	item := m.items[row]
@@ -909,10 +1096,10 @@ func NewBakModel(items []*BakEntry) *BakModel {
 	return m
 }
 
-func (m *BakModel) RowCount() int                    { return len(m.items) }
-func (m *BakModel) Checked(index int) bool           { return m.items[index].Checked }
-func (m *BakModel) SetChecked(index int, c bool) error  { m.items[index].Checked = c; return nil }
-func (m *BakModel) Items() []*BakEntry               { return m.items }
+func (m *BakModel) RowCount() int                      { return len(m.items) }
+func (m *BakModel) Checked(index int) bool             { return m.items[index].Checked }
+func (m *BakModel) SetChecked(index int, c bool) error { m.items[index].Checked = c; return nil }
+func (m *BakModel) Items() []*BakEntry                 { return m.items }
 
 func (m *BakModel) Value(row, col int) interface{} {
 	e := m.items[row]
